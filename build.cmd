@@ -34,7 +34,7 @@ cl /std:c++20 /utf-8 /EHsc /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN
   src\JsonLite.cpp ^
   ThirdPartyNotices.res ^
   /Fe:CodexUsageBar.exe ^
-  /link advapi32.lib bcrypt.lib crypt32.lib ole32.lib secur32.lib shell32.lib shlwapi.lib comdlg32.lib comctl32.lib winhttp.lib user32.lib gdi32.lib d2d1.lib d3d11.lib d3dcompiler.lib dxgi.lib dcomp.lib dwrite.lib windowscodecs.lib ws2_32.lib
+  /link advapi32.lib bcrypt.lib crypt32.lib ole32.lib secur32.lib shell32.lib shlwapi.lib comdlg32.lib comctl32.lib winhttp.lib user32.lib gdi32.lib d2d1.lib d3d11.lib d3dcompiler.lib dxgi.lib dcomp.lib dwmapi.lib dwrite.lib windowscodecs.lib ws2_32.lib
 if errorlevel 1 exit /b 1
 
 cl /std:c++20 /utf-8 /EHsc /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN ^

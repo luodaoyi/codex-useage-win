@@ -97,6 +97,10 @@ constexpr UINT kUiNextAccount = 84;
 constexpr UINT kUiSummary = 85;
 constexpr UINT kCommandGlassLiquid = 86;
 constexpr UINT kCommandGlassFrosted = 87;
+constexpr UINT kCommandGlassModeSnapshot = 88;
+constexpr UINT kCommandGlassModeLive = 89;
+constexpr UINT kCommandCopyScreenshot = 90;
+constexpr UINT kCommandSaveScreenshot = 91;
 constexpr UINT_PTR kGlassTimerId = 7;
 constexpr UINT kCommandAccountBase = 1000;
 constexpr UINT kMaxAuthMenuAccounts = 64;
@@ -321,11 +325,20 @@ PaceInfo BuildPaceInfo(const UsageSnapshot& snapshot) {
     return info;
 }
 
+AppBarWindow* gForegroundOwner = nullptr;
+
 }  // namespace
 
 AppBarWindow::AppBarWindow(HINSTANCE instance) : instance_(instance) {}
 
 AppBarWindow::~AppBarWindow() {
+    if (foregroundHook_ != nullptr) {
+        UnhookWinEvent(foregroundHook_);
+        foregroundHook_ = nullptr;
+    }
+    if (gForegroundOwner == this) {
+        gForegroundOwner = nullptr;
+    }
     if (modelScoreQueryFont_ != nullptr) {
         DeleteObject(modelScoreQueryFont_);
         modelScoreQueryFont_ = nullptr;
@@ -411,7 +424,7 @@ bool AppBarWindow::Create(const wchar_t* options) {
         WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
         kWindowClassName,
         LocalizeText(L"Codex Usage Widget", L"Codex 用量挂件"),
-        WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
+        WS_POPUP | WS_CLIPCHILDREN,
         0,
         0,
         100,
@@ -437,6 +450,10 @@ bool AppBarWindow::Create(const wchar_t* options) {
         SetLastError(static_cast<DWORD>(graphics));
         return false;
     }
+    glass_.SetLiveMode(glassLiveBackdrop_);
+    if (!glassLiveBackdrop_) {
+        glass_.CaptureBackdropOnce();
+    }
     ShowWindow(hwnd_, SW_SHOW);
     UpdateWindow(hwnd_);
     InvalidateRect(hwnd_, nullptr, TRUE);
@@ -444,8 +461,17 @@ bool AppBarWindow::Create(const wchar_t* options) {
     refreshCountdownSeconds_ = refreshIntervalSeconds_;
     releaseCheckCountdownSeconds_ = kReleaseCheckIntervalSeconds;
     SetTimer(hwnd_, kCountdownTimerId, 1000, nullptr);
-    SetTimer(hwnd_, kGlassTimerId, 33, nullptr);
+    SyncGlassTimer();
     if (previewMode_) return true;
+    gForegroundOwner = this;
+    foregroundHook_ = SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND,
+        EVENT_SYSTEM_FOREGROUND,
+        nullptr,
+        ForegroundWinEventProc,
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     RestartRefreshTimer();
     SetTimer(hwnd_, kTokenMaintenanceTimerId, static_cast<UINT>(kTokenMaintenanceIntervalSeconds * 1000), nullptr);
     RequestTokenMaintenance();
@@ -491,6 +517,16 @@ LRESULT AppBarWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) 
         case WM_TIMER:
             if (wParam == kGlassTimerId) {
                 if (!IsIconic(hwnd_) && IsWindowVisible(hwnd_)) InvalidateRect(hwnd_, nullptr, FALSE);
+            } else if (wParam == kBackdropPulseTimerId) {
+                KillTimer(hwnd_, kBackdropPulseTimerId);
+                if (!glassLiveBackdrop_ && !IsIconic(hwnd_) && IsWindowVisible(hwnd_)) {
+                    glass_.CaptureBackdropOnce();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+            } else if (wParam == kToastTimerId) {
+                KillTimer(hwnd_, kToastTimerId);
+                toastMessage_.clear();
+                InvalidateRect(hwnd_, nullptr, FALSE);
             } else if (wParam == kCountdownTimerId) {
                 if (snapshot_.success) {
                     snapshot_.fiveHour.resetAfterSeconds = std::max(0, snapshot_.fiveHour.resetAfterSeconds - 1);
@@ -551,6 +587,7 @@ LRESULT AppBarWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) 
 
         case WM_THEMECHANGED:
             RefreshTheme();
+            if (!glassLiveBackdrop_) ScheduleBackdropPulse(80);
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
 
@@ -559,12 +596,14 @@ LRESULT AppBarWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) 
             if (taskbarMode_) {
                 UpdateWindowBounds(false);
             }
+            if (!glassLiveBackdrop_) ScheduleBackdropPulse(80);
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
 
         case WM_DISPLAYCHANGE:
             DiscardDeviceResources();
             UpdateWindowBounds(true);
+            if (!glassLiveBackdrop_) ScheduleBackdropPulse(80);
             return 0;
 
         case WM_DPICHANGED:
@@ -654,6 +693,16 @@ LRESULT AppBarWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) 
             return 0;
 
         case WM_KEYDOWN:
+            if ((GetKeyState(VK_CONTROL) & 0x8000) != 0 && (GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+                if (wParam == 'C') {
+                    CopyShareScreenshot();
+                    return 0;
+                }
+                if (wParam == 'S') {
+                    SaveShareScreenshot();
+                    return 0;
+                }
+            }
             if (surface_ == Surface::Settings && wParam == VK_TAB) {
                 glassSliderFocused_ = true;
                 SetFocus(hwnd_);
@@ -779,6 +828,13 @@ LRESULT AppBarWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) 
         }
 
         case WM_DESTROY:
+            if (foregroundHook_ != nullptr) {
+                UnhookWinEvent(foregroundHook_);
+                foregroundHook_ = nullptr;
+            }
+            if (gForegroundOwner == this) {
+                gForegroundOwner = nullptr;
+            }
             if (modelScoreQueryFont_ != nullptr) {
                 DeleteObject(modelScoreQueryFont_);
                 modelScoreQueryFont_ = nullptr;
@@ -788,6 +844,8 @@ LRESULT AppBarWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) 
                 modelScoreQueryBrush_ = nullptr;
             }
             KillTimer(hwnd_, kGlassTimerId);
+            KillTimer(hwnd_, kBackdropPulseTimerId);
+            KillTimer(hwnd_, kToastTimerId);
             KillTimer(hwnd_, kCountdownTimerId);
             KillTimer(hwnd_, kRefreshTimerId);
             KillTimer(hwnd_, kResetConfirmTimerId);
@@ -1227,7 +1285,7 @@ void AppBarWindow::EnsureModelScoreQueryEdit() {
     if (modelScoreQueryEdit_ == nullptr) {
         return;
     }
-    GlassRenderer::ExcludeWindow(modelScoreQueryEdit_);
+    glass_.SetExtraExcludedWindow(modelScoreQueryEdit_);
     SetWindowSubclass(modelScoreQueryEdit_, [](HWND edit, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR data) -> LRESULT {
         const LRESULT result = DefSubclassProc(edit, message, wParam, lParam);
         if (message == WM_PAINT && GetWindowTextLengthW(edit) == 0) {
@@ -1994,8 +2052,13 @@ HRESULT AppBarWindow::EnsureBrandIcons() {
     if (codexIcon_ && grokIcon_) {
         return S_OK;
     }
-    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    const bool uninitCom = com == S_OK;
+    struct ComApartment {
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        ~ComApartment() { if (hr == S_OK) CoUninitialize(); }
+    } comApartment;
+    if (FAILED(comApartment.hr) && comApartment.hr != RPC_E_CHANGED_MODE) {
+        return comApartment.hr;
+    }
     Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.GetAddressOf()));
     auto load = [&](const unsigned char* bytes, size_t size, ID2D1Bitmap** bitmap) -> HRESULT {
@@ -2036,9 +2099,6 @@ HRESULT AppBarWindow::EnsureBrandIcons() {
         if (!grokIcon_) {
             load(kGrokIconPng, kGrokIconPngSize, grokIcon_.GetAddressOf());
         }
-    }
-    if (uninitCom) {
-        CoUninitialize();
     }
     return hr;
 }
@@ -2081,6 +2141,9 @@ void AppBarWindow::BeginDrag(DragMode mode, POINT screenPoint) {
         return;
     }
 
+    if (!glassLiveBackdrop_) {
+        glass_.CaptureBackdropOnce();
+    }
     dragMode_ = mode;
     dragStartPoint_ = screenPoint;
     dragStartRect_ = savedRect_;
@@ -2124,6 +2187,7 @@ void AppBarWindow::EndDrag(bool saveSettings) {
     if (saveSettings) {
         SaveSettings();
     }
+    InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void AppBarWindow::RequestRefresh(bool force) {
@@ -2891,18 +2955,22 @@ void AppBarWindow::UpdateGlassSlider(int x) {
 }
 
 void AppBarWindow::Paint(HDC) {
+    RenderFrame(true, true);
+}
+
+bool AppBarWindow::RenderFrame(bool present, bool includeToast) {
     RECT clientRect{};
     GetClientRect(hwnd_, &clientRect);
-    if (RectWidth(clientRect) <= 0 || RectHeight(clientRect) <= 0) return;
+    if (RectWidth(clientRect) <= 0 || RectHeight(clientRect) <= 0) return false;
     HRESULT hr = CreateDeviceResources();
     if (FAILED(hr)) {
         DiscardDeviceResources();
-        return;
+        return false;
     }
     hr = glass_.DrawBackdrop(glassFrosted_, glassStrength_, lightTheme_);
     if (FAILED(hr)) {
         DiscardDeviceResources();
-        return;
+        return false;
     }
     const UINT dpi = GetDpiForWindow(hwnd_);
     renderTarget_->SetDpi(static_cast<float>(dpi), static_cast<float>(dpi));
@@ -2919,11 +2987,163 @@ void AppBarWindow::Paint(HDC) {
     if (SUCCEEDED(hr)) renderTarget_->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), clip.Get()), nullptr);
     PaintContent(clientRect);
     DrawAccountDropdown();
+    if (includeToast) {
+        DrawToastBadge(clientRect);
+    }
     if (clip) renderTarget_->PopLayer();
     hr = renderTarget_->EndDraw();
-    if (SUCCEEDED(hr)) hr = glass_.Present();
-    if (FAILED(hr)) DiscardDeviceResources();
+    if (SUCCEEDED(hr) && present) hr = glass_.Present();
+    if (FAILED(hr)) {
+        DiscardDeviceResources();
+        return false;
+    }
     if (!modelScoreQueryPlaced_) HideModelScoreQueryEdit();
+    return true;
+}
+
+void AppBarWindow::DrawToastBadge(const RECT& clientRect) {
+    if (toastMessage_.empty() || !solidBrush_ || !textFormatFoot_) {
+        return;
+    }
+    const int padX = ScaleForDpi(hwnd_, 12);
+    const int padY = ScaleForDpi(hwnd_, 4);
+    const int badgeH = ScaleForDpi(hwnd_, 24);
+    const int maxW = std::max(ScaleForDpi(hwnd_, 80), RectWidth(clientRect) - ScaleForDpi(hwnd_, 28));
+    const int badgeW = std::min(maxW, MeasureTextWidthPx(textFormatFoot_.Get(), toastMessage_) + padX * 2);
+    const int left = clientRect.left + (RectWidth(clientRect) - badgeW) / 2;
+    const int bottom = clientRect.bottom - ScaleForDpi(hwnd_, 10);
+    const int top = bottom - badgeH;
+    D2D1_ROUNDED_RECT pill = D2D1::RoundedRect(
+        D2D1::RectF(static_cast<float>(left), static_cast<float>(top), static_cast<float>(left + badgeW), static_cast<float>(bottom)),
+        static_cast<float>(badgeH) * 0.5f,
+        static_cast<float>(badgeH) * 0.5f);
+    solidBrush_->SetColor(ToColorF(lightTheme_ ? RGB(21, 27, 24) : RGB(236, 240, 236), 0.90f));
+    renderTarget_->FillRoundedRectangle(pill, solidBrush_.Get());
+    solidBrush_->SetColor(ToColorF(lightTheme_ ? RGB(248, 249, 248) : RGB(21, 27, 24)));
+    RECT textRect = MakeRect(left + padX / 2, top + padY / 2, left + badgeW - padX / 2, bottom - padY / 2);
+    renderTarget_->DrawText(
+        toastMessage_.c_str(),
+        static_cast<UINT32>(toastMessage_.size()),
+        textFormatFoot_.Get(),
+        ToRectF(textRect),
+        solidBrush_.Get(),
+        D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+void AppBarWindow::SetGlassLiveBackdrop(bool live) {
+    glassLiveBackdrop_ = live;
+    glass_.SetLiveMode(live);
+    SyncGlassTimer();
+    if (!live) {
+        ScheduleBackdropPulse(40);
+    }
+    SaveFeatureSettings();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void AppBarWindow::SyncGlassTimer() {
+    if (hwnd_ == nullptr) {
+        return;
+    }
+    if (glassLiveBackdrop_) {
+        SetTimer(hwnd_, kGlassTimerId, 33, nullptr);
+    } else {
+        KillTimer(hwnd_, kGlassTimerId);
+        KillTimer(hwnd_, kBackdropPulseTimerId);
+    }
+}
+
+void AppBarWindow::ScheduleBackdropPulse(UINT delayMs) {
+    if (hwnd_ == nullptr || glassLiveBackdrop_) {
+        return;
+    }
+    SetTimer(hwnd_, kBackdropPulseTimerId, std::max<UINT>(16, delayMs), nullptr);
+}
+
+void AppBarWindow::ShowToast(const std::wstring& message) {
+    toastMessage_ = message;
+    if (hwnd_ != nullptr) {
+        SetTimer(hwnd_, kToastTimerId, 2500, nullptr);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void AppBarWindow::CopyShareScreenshot() {
+    if (!glassLiveBackdrop_) {
+        glass_.CaptureBackdropOnce();
+    }
+    if (!RenderFrame(false, false)) {
+        ShowToast(LocalizeText(L"Screenshot failed", L"截图失败"));
+        return;
+    }
+    const bool ok = glass_.CopyShareScreenshotToClipboard(true);
+    glass_.Present();
+    ShowToast(ok
+        ? LocalizeText(L"Screenshot copied to clipboard", L"已复制分享图到剪贴板")
+        : LocalizeText(L"Screenshot failed", L"截图失败"));
+}
+
+void AppBarWindow::SaveShareScreenshot() {
+    if (!glassLiveBackdrop_) {
+        glass_.CaptureBackdropOnce();
+    }
+    if (!RenderFrame(false, false)) {
+        ShowToast(LocalizeText(L"Screenshot failed", L"截图失败"));
+        return;
+    }
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t filePath[MAX_PATH] = {};
+    swprintf_s(
+        filePath,
+        L"CodexUsageBar-%04u%02u%02u-%02u%02u%02u.png",
+        st.wYear,
+        st.wMonth,
+        st.wDay,
+        st.wHour,
+        st.wMinute,
+        st.wSecond);
+    glass_.Present();
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd_;
+    ofn.lpstrFilter = L"PNG Image (*.png)\0*.png\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = filePath;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"png";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW(&ofn)) {
+        return;
+    }
+    if (!RenderFrame(false, false)) {
+        ShowToast(LocalizeText(L"Save failed", L"保存失败"));
+        return;
+    }
+    const bool ok = glass_.SaveShareScreenshotPng(filePath, true);
+    glass_.Present();
+    ShowToast(ok
+        ? LocalizeText(L"Saved PNG screenshot", L"已保存 PNG 截图")
+        : LocalizeText(L"Save failed", L"保存失败"));
+}
+
+void CALLBACK AppBarWindow::ForegroundWinEventProc(
+    HWINEVENTHOOK,
+    DWORD event,
+    HWND hwnd,
+    LONG,
+    LONG,
+    DWORD,
+    DWORD) {
+    if (event != EVENT_SYSTEM_FOREGROUND || gForegroundOwner == nullptr) {
+        return;
+    }
+    AppBarWindow* self = gForegroundOwner;
+    if (self->hwnd_ == nullptr || hwnd == self->hwnd_ || self->glassLiveBackdrop_ || self->previewMode_) {
+        return;
+    }
+    if (!IsIconic(self->hwnd_) && IsWindowVisible(self->hwnd_)) {
+        self->ScheduleBackdropPulse(150);
+    }
 }
 
 void AppBarWindow::DrawAccountDropdown() {
@@ -3591,6 +3811,7 @@ void AppBarWindow::PaintContent(const RECT& outerRect) {
             chip(grokTab, L"Grok", provider_ == L"grok" && surface_ == Surface::Usage, kCommandProviderGrok);
         }
         const std::wstring summaryLabel = LocalizeText(L"Summary", L"汇总");
+        const std::wstring shotLabel = LocalizeText(L"Shot", L"截图");
         const std::wstring settingsLabel = surface_ == Surface::Settings
             ? LocalizeText(L"Done", L"完成")
             : LocalizeText(L"Settings", L"设置");
@@ -3603,9 +3824,15 @@ void AppBarWindow::PaintContent(const RECT& outerRect) {
         const int refreshW = chipWidth(refreshLabel);
         const int settingsW = chipWidth(settingsLabel);
         const int summaryW = chipWidth(summaryLabel);
+        const int shotW = chipWidth(shotLabel);
         RECT refreshRect = MakeRect(right - refreshW, row1, right, row1 + rowH);
         RECT settingsRect = MakeRect(refreshRect.left - gap - settingsW, row1, refreshRect.left - gap, row1 + rowH);
         RECT summaryRect = MakeRect(settingsRect.left - gap - summaryW, row1, settingsRect.left - gap, row1 + rowH);
+        RECT shotRect = MakeRect(summaryRect.left - gap - shotW, row1, summaryRect.left - gap, row1 + rowH);
+        const int leftReserved = showProviderTabs ? (left + ScaleForDpi(hwnd_, 70) + gap + ScaleForDpi(hwnd_, 62)) : left;
+        if (shotRect.left >= leftReserved + (showProviderTabs ? gap : 0)) {
+            chip(shotRect, shotLabel, false, kCommandCopyScreenshot);
+        }
         chip(summaryRect, summaryLabel, surface_ == Surface::Summary, kUiSummary);
         chip(settingsRect, settingsLabel, surface_ == Surface::Settings, kUiSettings);
         chip(refreshRect, refreshLabel, false, kCommandRefresh);
@@ -3714,7 +3941,16 @@ void AppBarWindow::PaintContent(const RECT& outerRect) {
                     ? LocalizeText(L"Drag to preview · Arrow keys to fine tune", L"拖动实时预览 · 方向键微调")
                     : LocalizeText(L"Live backdrop unavailable · using a solid surface", L"实时背景暂不可用 · 当前使用实色面板"), hint, textSecondary,
                     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP, true);
-                y += ScaleForDpi(hwnd_, 36);
+                y += ScaleForDpi(hwnd_, 30);
+                wrapChips({
+                    {LocalizeText(L"Screenshot-friendly", L"可截图模式"), kCommandGlassModeSnapshot},
+                    {LocalizeText(L"Live stream", L"动态实时流"), kCommandGlassModeLive},
+                }, [&](UINT command) { return glassLiveBackdrop_ ? command == kCommandGlassModeLive : command == kCommandGlassModeSnapshot; });
+                wrapChips({
+                    {LocalizeText(L"Copy screenshot", L"复制分享图"), kCommandCopyScreenshot},
+                    {LocalizeText(L"Save PNG...", L"保存 PNG…"), kCommandSaveScreenshot},
+                }, [](UINT) { return false; });
+                y += ScaleForDpi(hwnd_, 4);
                 section(LocalizeText(L"Account", L"账号"));
                 const std::vector<AccountEntry> allAccounts = accounts_.List(L"");
                 if (allAccounts.empty()) {
@@ -4655,6 +4891,8 @@ HMENU AppBarWindow::CreateContextMenuHandle() {
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(rankingMenu), LocalizeText(L"Smart ranking", L"智能评分排名"));
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(languageMenu), LocalizeText(L"Language", L"语言"));
     AppendMenuW(menu, MF_STRING, kCommandResetPosition, LocalizeText(L"Reset widget position", L"重置组件位置"));
+    AppendMenuW(menu, MF_STRING, kCommandCopyScreenshot, LocalizeText(L"Copy screenshot", L"复制分享图"));
+    AppendMenuW(menu, MF_STRING, kCommandSaveScreenshot, LocalizeText(L"Save screenshot...", L"保存截图…"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCommandExit, LocalizeText(L"Exit", L"退出"));
 
@@ -4663,6 +4901,8 @@ HMENU AppBarWindow::CreateContextMenuHandle() {
 
 void AppBarWindow::HandleMenuCommand(UINT command) {
     if (previewMode_ && command != kCommandGlassLiquid && command != kCommandGlassFrosted
+        && command != kCommandGlassModeSnapshot && command != kCommandGlassModeLive
+        && command != kCommandCopyScreenshot && command != kCommandSaveScreenshot
         && command != kCommandFullMode && command != kCommandSimpleMode && command != kCommandTaskbarMode
         && command != kCommandLanguageEnglish && command != kCommandLanguageChinese
         && !(command >= kCommandLanguageTraditional && command <= kCommandLanguageFrench)
@@ -4672,6 +4912,12 @@ void AppBarWindow::HandleMenuCommand(UINT command) {
         glassFrosted_ = command == kCommandGlassFrosted;
         SaveFeatureSettings();
         InvalidateRect(hwnd_, nullptr, FALSE);
+    } else if (command == kCommandGlassModeSnapshot || command == kCommandGlassModeLive) {
+        SetGlassLiveBackdrop(command == kCommandGlassModeLive);
+    } else if (command == kCommandCopyScreenshot) {
+        CopyShareScreenshot();
+    } else if (command == kCommandSaveScreenshot) {
+        SaveShareScreenshot();
     } else if (command == kCommandImportAccount) {
         ImportAccount();
     } else if (command == kCommandPasteImport) {
@@ -4762,6 +5008,9 @@ void AppBarWindow::HandleMenuCommand(UINT command) {
         InvalidateRect(hwnd_, nullptr, FALSE);
         RequestRefresh(true);
     } else if (command == kCommandRefresh) {
+        if (!glassLiveBackdrop_) {
+            ScheduleBackdropPulse(50);
+        }
         RequestRefresh(true);
         if (showModelScores_) {
             RequestModelScoresRefresh(true);

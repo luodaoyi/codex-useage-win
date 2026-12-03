@@ -60,6 +60,8 @@ private:
     static constexpr UINT_PTR kModelScoresTimerId = 4;
     static constexpr UINT_PTR kResetStatusTimerId = 5;
     static constexpr UINT_PTR kTokenMaintenanceTimerId = 6;
+    static constexpr UINT_PTR kBackdropPulseTimerId = 8;
+    static constexpr UINT_PTR kToastTimerId = 9;
     // Check every configured account, shown or not. Independent of the usage interval.
     static constexpr int kTokenMaintenanceIntervalSeconds = 300;
     static constexpr UINT kBrowserDoneMessage = WM_APP + 6;
@@ -258,8 +260,24 @@ private:
     HRESULT CreateMonoTextFormat(float sizePixels, DWRITE_FONT_WEIGHT weight, IDWriteTextFormat** format);
 
     void Paint(HDC hdc);
+    bool RenderFrame(bool present, bool includeToast);
     void PaintContent(const RECT& clientRect);
     void DrawAccountDropdown();
+    void DrawToastBadge(const RECT& clientRect);
+    void SetGlassLiveBackdrop(bool live);
+    void SyncGlassTimer();
+    void ScheduleBackdropPulse(UINT delayMs);
+    void CopyShareScreenshot();
+    void SaveShareScreenshot();
+    void ShowToast(const std::wstring& message);
+    static void CALLBACK ForegroundWinEventProc(
+        HWINEVENTHOOK hook,
+        DWORD event,
+        HWND hwnd,
+        LONG idObject,
+        LONG idChild,
+        DWORD eventThread,
+        DWORD eventTime);
     void ShowContextMenu(POINT screenPoint);
     HMENU CreateContextMenuHandle();
     struct ModelScoreColumnWidths {
@@ -384,6 +402,9 @@ private:
     int settingsScrollMax_ = 0;
     bool glassFrosted_ = true;
     int glassStrength_ = 75;
+    bool glassLiveBackdrop_ = false;
+    HWINEVENTHOOK foregroundHook_ = nullptr;
+    std::wstring toastMessage_;
     RECT glassSliderRect_ = {};
     bool glassSliderDragging_ = false;
     bool glassSliderFocused_ = false;

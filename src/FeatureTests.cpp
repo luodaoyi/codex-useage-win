@@ -3,6 +3,7 @@
 #include "BrowserSignIn.h"
 #include "CodexUsageFetcher.h"
 #include "GrokBilling.h"
+#include "GlassRenderer.h"
 #include "ProxyConfig.h"
 #include "QuotaEstimate.h"
 #include "ResetStatus.h"
@@ -523,6 +524,44 @@ void TestModelNameQuery() {
     Expect(SeriesModelColor(0, false) != SeriesModelColor(12, false), "index 12 does not reuse index 0");
 }
 
+void TestSharePixels() {
+    const std::vector<uint8_t> background{100, 120, 140, 7};
+    std::vector<uint8_t> result;
+    const auto composite = [&](const std::vector<uint8_t>& widget) {
+        GlassRenderer::CompositeSharePixels(background.data(), 4, widget.data(), 4,
+            1, 1, 0, &result);
+    };
+    composite({10, 20, 30, 255});
+    Expect(result == std::vector<uint8_t>({10, 20, 30, 255}),
+        "share opaque pixel replaces backdrop");
+    composite({0, 0, 0, 0});
+    Expect(result == std::vector<uint8_t>({100, 120, 140, 255}),
+        "share transparent pixel preserves backdrop and forces opaque alpha");
+    composite({20, 40, 60, 128});
+    Expect(result == std::vector<uint8_t>({70, 100, 130, 255}),
+        "share half alpha blends premultiplied channels with rounding");
+    composite({250, 240, 230, 128});
+    Expect(result == std::vector<uint8_t>({255, 255, 255, 255}),
+        "share channels clamp instead of wrapping");
+
+    // Padded rows exercise both source strides as well as margin placement.
+    const std::vector<uint8_t> paddedBackground{
+        1,2,3,4, 5,6,7,8, 9,10,11,12, 99,99,99,99,
+        13,14,15,16, 17,18,19,20, 21,22,23,24, 99,99,99,99,
+        25,26,27,28, 29,30,31,32, 33,34,35,36, 99,99,99,99,
+        37,38,39,40, 41,42,43,44, 45,46,47,48, 99,99,99,99};
+    const std::vector<uint8_t> widget{50,60,70,255, 99,99,99,99,
+        80,90,100,255, 99,99,99,99};
+    GlassRenderer::CompositeSharePixels(paddedBackground.data(), 16, widget.data(), 8,
+        1, 2, 1, &result);
+    Expect(result == std::vector<uint8_t>({
+        1,2,3,255, 5,6,7,255, 9,10,11,255,
+        13,14,15,255, 50,60,70,255, 21,22,23,255,
+        25,26,27,255, 80,90,100,255, 33,34,35,255,
+        37,38,39,255, 41,42,43,255, 45,46,47,255}),
+        "share margin surrounds widget and respects padded source strides");
+}
+
 void TestPkce() {
     const PkceMaterial material = MakePkceMaterial();
     Expect(material.verifier.size() >= 32 && material.challenge.size() == 43, "pkce sizes");
@@ -537,6 +576,7 @@ void TestPkce() {
 }  // namespace
 
 int main() {
+    TestSharePixels();
     TestAccounts();
     TestUsageWindows();
     TestResetStatus();

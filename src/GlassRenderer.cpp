@@ -2,6 +2,11 @@
 #include "GlassShader.h"
 
 #include <d3dcompiler.h>
+#include <dwmapi.h>
+#include <wincodec.h>
+#include <cmath>
+#include <cstring>
+#include <limits>
 #include <algorithm>
 
 using Microsoft::WRL::ComPtr;
@@ -16,21 +21,118 @@ struct Parameters {
 };
 static_assert(sizeof(Parameters) == 80);
 
+HRESULT EncodeSharePng(const std::vector<uint8_t>& pixels, UINT width, UINT height,
+    std::vector<uint8_t>& png) {
+    struct Apartment {
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        ~Apartment() { if (SUCCEEDED(hr)) CoUninitialize(); }
+    } apartment;
+    if (FAILED(apartment.hr) && apartment.hr != RPC_E_CHANGED_MODE) return apartment.hr;
+    ComPtr<IWICImagingFactory> factory;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(&factory));
+    if (FAILED(hr)) return hr;
+    ComPtr<IStream> stream;
+    hr = CreateStreamOnHGlobal(nullptr, TRUE, &stream);
+    if (FAILED(hr)) return hr;
+    ComPtr<IWICBitmapEncoder> encoder;
+    hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
+    if (FAILED(hr)) return hr;
+    hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
+    if (FAILED(hr)) return hr;
+    ComPtr<IWICBitmapFrameEncode> frame;
+    hr = encoder->CreateNewFrame(&frame, nullptr);
+    if (FAILED(hr)) return hr;
+    hr = frame->Initialize(nullptr);
+    if (FAILED(hr)) return hr;
+    hr = frame->SetSize(width, height);
+    if (FAILED(hr)) return hr;
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+    hr = frame->SetPixelFormat(&format);
+    if (FAILED(hr)) return hr;
+    if (format != GUID_WICPixelFormat32bppBGRA) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+    hr = frame->WritePixels(height, width * 4, static_cast<UINT>(pixels.size()),
+        const_cast<BYTE*>(pixels.data()));
+    if (FAILED(hr)) return hr;
+    hr = frame->Commit();
+    if (FAILED(hr)) return hr;
+    hr = encoder->Commit();
+    if (FAILED(hr)) return hr;
+    STATSTG stat{};
+    hr = stream->Stat(&stat, STATFLAG_NONAME);
+    if (FAILED(hr)) return hr;
+    if (stat.cbSize.QuadPart > std::numeric_limits<ULONG>::max()) return E_OUTOFMEMORY;
+    hr = stream->Seek({}, STREAM_SEEK_SET, nullptr);
+    if (FAILED(hr)) return hr;
+    png.resize(static_cast<size_t>(stat.cbSize.QuadPart));
+    ULONG read = 0;
+    hr = stream->Read(png.data(), static_cast<ULONG>(png.size()), &read);
+    if (FAILED(hr)) return hr;
+    return read == png.size() ? S_OK : STG_E_READFAULT;
 }
 
-bool GlassRenderer::ExcludeWindow(HWND window) {
+HRESULT ReadTexture(ID3D11Device* device, ID3D11DeviceContext* gpu,
+    ID3D11Texture2D* texture, const D3D11_BOX& region, std::vector<uint8_t>& pixels) {
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    desc.Width = region.right - region.left;
+    desc.Height = region.bottom - region.top;
+    desc.MipLevels = desc.ArraySize = 1;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = desc.MiscFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> staging;
+    HRESULT hr = device->CreateTexture2D(&desc, nullptr, &staging);
+    if (FAILED(hr)) return hr;
+    gpu->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture, 0, &region);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    hr = gpu->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr)) return hr;
+    struct Unmap {
+        ID3D11DeviceContext* gpu;
+        ID3D11Texture2D* texture;
+        ~Unmap() { gpu->Unmap(texture, 0); }
+    } unmap{gpu, staging.Get()};
+    const size_t stride = static_cast<size_t>(desc.Width) * 4;
+    pixels.resize(stride * desc.Height);
+    for (UINT y = 0; y < desc.Height; ++y)
+        std::memcpy(pixels.data() + y * stride,
+            static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch, stride);
+    return S_OK;
+}
+
+}
+
+bool GlassRenderer::SetWindowExcluded(HWND window, bool excluded) {
     // Like Atrium, exclude only from Desktop Duplication when available.
     // WDA is the documented alternative, but also hides the widget in recordings.
     struct Data { DWORD attribute; PVOID value; SIZE_T size; };
     using SetAttribute = BOOL(WINAPI*)(HWND, Data*);
     auto set = reinterpret_cast<SetAttribute>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute"));
-    BOOL enabled = TRUE;
+    BOOL enabled = excluded ? TRUE : FALSE;
     Data data{24, &enabled, sizeof(enabled)}; // WCA_EXCLUDED_FROM_DDA
     if (set && set(window, &data)) return true;
-    return SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE) != FALSE;
+    return SetWindowDisplayAffinity(window, excluded ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE) != FALSE;
+}
+
+void GlassRenderer::SetExtraExcludedWindow(HWND child) {
+    if (extraExcluded_) SetWindowExcluded(extraExcluded_, false);
+    extraExcluded_ = child;
+    if (extraExcluded_) SetWindowExcluded(extraExcluded_, liveMode_);
+}
+
+void GlassRenderer::SetLiveMode(bool live) {
+    liveMode_ = live;
+    if (!live) capture_.Reset();
+    exclusion_ = window_ && SetWindowExcluded(window_, live);
+    if (extraExcluded_) SetWindowExcluded(extraExcluded_, live);
 }
 
 void GlassRenderer::Reset() {
+    if (window_) SetWindowExcluded(window_, false);
+    if (extraExcluded_) SetWindowExcluded(extraExcluded_, false);
+    window_ = extraExcluded_ = nullptr;
+    exclusion_ = false;
     if (drawing_) drawing_->SetTarget(nullptr);
     canvas_.Reset(); view_.Reset(); backdropView_.Reset(); backdrop_.Reset();
     backdropTarget_.Reset(); desktop_.Reset(); desktopView_.Reset(); copy_.Reset();
@@ -46,7 +148,8 @@ void GlassRenderer::Reset() {
 HRESULT GlassRenderer::Initialize(HWND window) {
     window_ = window;
     monitor_ = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
-    exclusion_ = ExcludeWindow(window);
+    exclusion_ = liveMode_ && SetWindowExcluded(window, true);
+    if (liveMode_ && extraExcluded_) SetWindowExcluded(extraExcluded_, true);
     ComPtr<IDXGIFactory1> factory;
     HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
     if (FAILED(hr)) return hr;
@@ -184,7 +287,7 @@ HRESULT GlassRenderer::Resize(int width, int height) {
 
 HRESULT GlassRenderer::Ensure(HWND window, int width, int height) {
     if (width <= 0 || height <= 0) return E_INVALIDARG;
-    if (monitor_ != MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST)) Reset();
+    if (monitor_ && monitor_ != MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST)) Reset();
     if (!device_) {
         HRESULT hr = Initialize(window);
         if (FAILED(hr)) { Reset(); return hr; }
@@ -209,29 +312,91 @@ HRESULT GlassRenderer::Capture() {
         retryAt_ = GetTickCount64() + 1000;
         return hr;
     }
-    ComPtr<ID3D11Texture2D> frame;
-    hr = resource.As(&frame);
-    if (SUCCEEDED(hr)) {
-        D3D11_TEXTURE2D_DESC desc{};
-        frame->GetDesc(&desc);
-        DXGI_OUTDUPL_DESC captureDesc{};
-        capture_->GetDesc(&captureDesc);
-        rotation_ = captureDesc.Rotation;
-        if (!desktop_) {
-            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            desc.MiscFlags = desc.CPUAccessFlags = 0;
-            desc.Usage = D3D11_USAGE_DEFAULT;
-            hr = device_->CreateTexture2D(&desc, nullptr, &desktop_);
-            if (SUCCEEDED(hr)) hr = device_->CreateShaderResourceView(desktop_.Get(), nullptr, &desktopView_);
-        }
-        if (SUCCEEDED(hr)) gpu_->CopyResource(desktop_.Get(), frame.Get());
-    }
+    hr = CopyDesktopFrame(resource.Get());
     HRESULT release = capture_->ReleaseFrame();
     return FAILED(hr) ? hr : release;
 }
 
+HRESULT GlassRenderer::CopyDesktopFrame(IDXGIResource* resource) {
+    ComPtr<ID3D11Texture2D> frame;
+    HRESULT hr = resource->QueryInterface(IID_PPV_ARGS(&frame));
+    if (FAILED(hr)) return hr;
+    D3D11_TEXTURE2D_DESC desc{}, previous{};
+    frame->GetDesc(&desc);
+    if (desktop_) desktop_->GetDesc(&previous);
+    if (!desktop_ || desc.Width != previous.Width || desc.Height != previous.Height
+        || desc.Format != previous.Format) {
+        desktopView_.Reset();
+        desktop_.Reset();
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        desc.MiscFlags = desc.CPUAccessFlags = 0;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        hr = device_->CreateTexture2D(&desc, nullptr, &desktop_);
+        if (FAILED(hr)) return hr;
+    }
+    if (!desktopView_) {
+        hr = device_->CreateShaderResourceView(desktop_.Get(), nullptr, &desktopView_);
+        if (FAILED(hr)) return hr;
+    }
+    DXGI_OUTDUPL_DESC captureDesc{};
+    capture_->GetDesc(&captureDesc);
+    rotation_ = captureDesc.Rotation;
+    gpu_->CopyResource(desktop_.Get(), frame.Get());
+    return S_OK;
+}
+
+HRESULT GlassRenderer::CaptureBackdropOnce() {
+    struct Scope {
+        GlassRenderer* renderer;
+        bool visible;
+        ~Scope() {
+            if (!renderer->LiveMode()) renderer->capture_.Reset();
+            if (visible) {
+                SetWindowExcluded(renderer->window_, false);
+                if (renderer->extraExcluded_) SetWindowExcluded(renderer->extraExcluded_, false);
+            }
+        }
+    } scope{this, IsWindowVisible(window_) != FALSE};
+    if (!device_ || !output_) return E_UNEXPECTED;
+    // A failed pulse is retried by DrawBackdrop after the existing backoff.
+    retryAt_ = GetTickCount64() + 1000;
+    if (scope.visible) {
+        if (!SetWindowExcluded(window_, true)) return HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
+        if (extraExcluded_ && !SetWindowExcluded(extraExcluded_, true))
+            return HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
+        HRESULT hr = DwmFlush();
+        if (FAILED(hr)) return hr;
+    }
+    if (!capture_) {
+        HRESULT hr = output_->DuplicateOutput(device_.Get(), &capture_);
+        if (FAILED(hr)) return hr;
+    }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        DXGI_OUTDUPL_FRAME_INFO info{};
+        ComPtr<IDXGIResource> resource;
+        HRESULT hr = capture_->AcquireNextFrame(120, &info, &resource);
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+            HRESULT flushed = DwmFlush();
+            if (FAILED(flushed)) return flushed;
+            continue;
+        }
+        if (FAILED(hr)) {
+            capture_.Reset();
+            return hr;
+        }
+        hr = CopyDesktopFrame(resource.Get());
+        HRESULT released = capture_->ReleaseFrame();
+        if (FAILED(hr)) return hr;
+        if (FAILED(released)) return released;
+        retryAt_ = 0;
+        return S_OK;
+    }
+    return DXGI_ERROR_WAIT_TIMEOUT;
+}
+
 HRESULT GlassRenderer::DrawBackdrop(bool frosted, int strength, bool light) {
-    captureStatus_ = Capture();
+    if (liveMode_) captureStatus_ = Capture();
+    else if (!desktopView_ && GetTickCount64() >= retryAt_) captureStatus_ = CaptureBackdropOnce();
     const float dpi = GetDpiForWindow(window_) / 96.0f;
     POINT position{};
     ClientToScreen(window_, &position);
@@ -284,6 +449,118 @@ HRESULT GlassRenderer::DrawBackdrop(bool frosted, int strength, bool light) {
     gpu_->Draw(3, 0);
     gpu_->PSSetShaderResources(0, 1, &empty);
     return device_->GetDeviceRemovedReason();
+}
+
+HRESULT GlassRenderer::ReadSharePixels(bool includeBackdropMargin,
+    std::vector<uint8_t>& pixels, UINT& width, UINT& height) {
+    if (!device_ || !gpu_ || !swap_ || width_ <= 0 || height_ <= 0) return E_UNEXPECTED;
+    const int margin = includeBackdropMargin && hasBackdrop_ && backdrop_
+        ? std::clamp(static_cast<int>(std::lround(24.0f * GetDpiForWindow(window_) / 96.0f)), 16, 64)
+        : 0;
+    width = width_ + 2 * margin;
+    height = height_ + 2 * margin;
+    if (static_cast<uint64_t>(width) * height * 4 > std::numeric_limits<UINT>::max()
+        || width > static_cast<UINT>(std::numeric_limits<int>::max() / 4))
+        return E_OUTOFMEMORY;
+    ComPtr<ID3D11Texture2D> widget;
+    HRESULT hr = swap_->GetBuffer(0, IID_PPV_ARGS(&widget));
+    if (FAILED(hr)) return hr;
+    D3D11_BOX region{0, 0, 0, static_cast<UINT>(width_), static_cast<UINT>(height_), 1};
+    std::vector<uint8_t> widgetPixels;
+    hr = ReadTexture(device_.Get(), gpu_.Get(), widget.Get(), region, widgetPixels);
+    if (FAILED(hr)) return hr;
+    if (margin) {
+        const UINT origin = kPadding - margin;
+        region = {origin, origin, 0, origin + width, origin + height, 1};
+        std::vector<uint8_t> background;
+        hr = ReadTexture(device_.Get(), gpu_.Get(), backdrop_.Get(), region, background);
+        if (FAILED(hr)) return hr;
+        CompositeSharePixels(background.data(), width * 4, widgetPixels.data(), width_ * 4,
+            width_, height_, margin, &pixels);
+    } else {
+        pixels = std::move(widgetPixels);
+        for (size_t i = 0; i < pixels.size(); i += 4) {
+            const unsigned alpha = pixels[i + 3];
+            for (size_t c = 0; c < 3; ++c)
+                pixels[i + c] = alpha ? static_cast<uint8_t>(
+                    std::min(255u, (pixels[i + c] * 255u + alpha / 2) / alpha)) : 0;
+        }
+    }
+    return S_OK;
+}
+
+bool GlassRenderer::CopyShareScreenshotToClipboard(bool includeBackdropMargin) {
+    std::vector<uint8_t> pixels, png;
+    UINT width = 0, height = 0;
+    if (FAILED(ReadSharePixels(includeBackdropMargin, pixels, width, height))
+        || FAILED(EncodeSharePng(pixels, width, height, png))) return false;
+    const UINT pngFormat = RegisterClipboardFormatW(L"PNG");
+    if (!pngFormat) return false;
+    struct Memory {
+        HGLOBAL handle;
+        ~Memory() { if (handle) GlobalFree(handle); }
+    } dib{GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPV5HEADER) + pixels.size())},
+      encoded{GlobalAlloc(GMEM_MOVEABLE, png.size())};
+    if (!dib.handle || !encoded.handle) return false;
+    auto* header = static_cast<BITMAPV5HEADER*>(GlobalLock(dib.handle));
+    if (!header) return false;
+    *header = {};
+    header->bV5Size = sizeof(*header);
+    header->bV5Width = static_cast<LONG>(width);
+    header->bV5Height = -static_cast<LONG>(height);
+    header->bV5Planes = 1;
+    header->bV5BitCount = 32;
+    header->bV5Compression = BI_RGB;
+    header->bV5SizeImage = static_cast<DWORD>(pixels.size());
+    header->bV5RedMask = 0x00ff0000;
+    header->bV5GreenMask = 0x0000ff00;
+    header->bV5BlueMask = 0x000000ff;
+    header->bV5AlphaMask = 0xff000000;
+    header->bV5CSType = LCS_sRGB;
+    std::memcpy(header + 1, pixels.data(), pixels.size());
+    GlobalUnlock(dib.handle);
+    void* bytes = GlobalLock(encoded.handle);
+    if (!bytes) return false;
+    std::memcpy(bytes, png.data(), png.size());
+    GlobalUnlock(encoded.handle);
+    if (!window_ || !OpenClipboard(window_)) return false;
+    struct Clipboard { ~Clipboard() { CloseClipboard(); } } clipboard;
+    if (!EmptyClipboard()) return false;
+    if (!SetClipboardData(CF_DIBV5, dib.handle)) return false;
+    dib.handle = nullptr;
+    if (!SetClipboardData(pngFormat, encoded.handle)) return false;
+    encoded.handle = nullptr;
+    return true;
+}
+
+bool GlassRenderer::SaveShareScreenshotPng(const std::wstring& path, bool includeBackdropMargin) {
+    if (path.empty()) return false;
+    std::vector<uint8_t> pixels, png;
+    UINT width = 0, height = 0;
+    if (FAILED(ReadSharePixels(includeBackdropMargin, pixels, width, height))
+        || FAILED(EncodeSharePng(pixels, width, height, png))) return false;
+    const std::wstring temporary = path + L".tmp." + std::to_wstring(GetCurrentProcessId())
+        + L"." + std::to_wstring(GetTickCount64());
+    HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    size_t offset = 0;
+    bool ok = true;
+    while (offset < png.size()) {
+        DWORD written = 0;
+        if (!WriteFile(file, png.data() + offset, static_cast<DWORD>(png.size() - offset),
+            &written, nullptr) || !written) {
+            ok = false;
+            break;
+        }
+        offset += written;
+    }
+    if (ok) ok = FlushFileBuffers(file) != FALSE;
+    if (!CloseHandle(file)) ok = false;
+    if (ok) ok = MoveFileExW(temporary.c_str(), path.c_str(),
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+    if (!ok) DeleteFileW(temporary.c_str());
+    return ok;
 }
 
 HRESULT GlassRenderer::Present() {
