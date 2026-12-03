@@ -15,6 +15,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -246,6 +247,219 @@ void TestProxyAndUpdate() {
     std::filesystem::remove(file);
 }
 
+void TestGeminiModelIq() {
+    const std::string path = "/assets/model-iq-metrics-abc123.json";
+    Expect(ExtractGeminiMetricsPathFromJs("const METRICS_URL = '" + path + "';") == path,
+        "gemini metrics path single quotes");
+    Expect(ExtractGeminiMetricsPathFromJs("let METRICS_URL\t=\n\"" + path + "\";") == path,
+        "gemini metrics path double quotes and whitespace");
+    for (const std::string invalid : std::vector<std::string>{"relative.json", "//evil.test/a.json", "/a.json?x=1",
+        "/a.JSON", "/a b.json", "/a\tb.json", "/a\nb.json", "", "https://evil.test/a.json"}) {
+        Expect(!ExtractGeminiMetricsPathFromJs("METRICS_URL='" + invalid + "';"),
+            "gemini metrics rejects unsafe path");
+    }
+    for (char control : {'\0', '\x01', '\x7f'}) {
+        Expect(!ExtractGeminiMetricsPathFromJs("METRICS_URL='/a" + std::string(1, control) + ".json';"),
+            "gemini metrics rejects control character");
+    }
+    Expect(!ExtractGeminiMetricsPathFromJs("OTHER_METRICS_URL='/a.json';"),
+        "gemini metrics requires exact variable");
+    Expect(!ExtractGeminiMetricsPathFromJs("METRICS_URL='/a.json\";"),
+        "gemini metrics rejects mismatched quotes");
+    Expect(!ExtractGeminiMetricsPathFromJs("const nothing = 1;"), "gemini metrics missing assignment");
+    Expect(Sha256HexUtf8("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "sha256 empty input");
+    Expect(Sha256HexUtf8("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "sha256 abc lowercase hex");
+    Expect(Sha256HexUtf8(std::string("a\0b", 3))
+        == "59b271ae1bbcb1d31d41929817f4b16fb439eb4f31520b5ad1d5ce98920a7138",
+        "sha256 includes embedded nul");
+    Expect(Sha256HexUtf8("\xe4\xbd\xa0\xe5\xa5\xbd")
+        == "670d9743542cae3ea7ebe36af56bd53648b0a1126162e78d81a32934a711302e",
+        "sha256 utf8 bytes");
+
+    const std::string scores = R"({
+        "schema":1,
+        "round":{"id":"round-1","score_max":150,"published_at":"published",
+            "completed_at":"completed","verified_at":"verified"},
+        "tasks":[{"id":"combined","weight":60},{"id":"pompeii","weight":45},
+            {"id":"pelican","weight":22.5},{"id":"candy","weight":22.5}],
+        "models":[
+            {"id":"gemini-4-argon","name":"Gemini 4 Argon","variants":[
+                {"id":"argon-high","effort":"high","score":100},
+                {"id":"argon-low","effort":"low","score":85},
+                {"id":"argon-zero","effort":"zero","score":0},
+                {"id":"duplicate","effort":"high","score":149},
+                {"id":"null","effort":"null","score":null},
+                {"id":"missing","effort":"missing"},
+                {"id":"","effort":"high","score":150},
+                {"id":"empty-effort","effort":"","score":150},
+                {"id":"negative","effort":"negative","score":-1},
+                {"id":"large","effort":"large","score":151},
+                {"id":"text","effort":"text","score":"120"}]},
+            {"id":"gemini-3.8-flash","name":"","variants":[
+                {"id":"flash-high","effort":"high","score":100},
+                {"id":"flash-max","effort":"max","score":150}]},
+            {"id":"","variants":[{"id":"bad","effort":"high","score":150}]},
+            {"id":"missing-variants"}]
+    })";
+    const std::string metrics = R"({"schema":"gemini-iq-metrics/1","round_id":"round-1",
+        "items":[
+            {"variant_id":"argon-high","task_id":"combined","duration_seconds":60,"api_equivalent_usd":1},
+            {"variant_id":"argon-high","task_id":"pompeii","duration_seconds":120,"api_equivalent_usd":2},
+            {"variant_id":"argon-high","task_id":"pelican","duration_seconds":180,"api_equivalent_usd":3},
+            {"variant_id":"argon-high","task_id":"candy","duration_seconds":240,"api_equivalent_usd":4},
+            {"variant_id":"argon-high","task_id":"candy","duration_seconds":999,"api_equivalent_usd":999},
+            {"variant_id":"argon-high","task_id":"other","duration_seconds":999,"api_equivalent_usd":999},
+            {"variant_id":"unknown","task_id":"candy","duration_seconds":999,"api_equivalent_usd":999}]
+    })";
+    const auto replace = [](std::string text, const std::string& from, const std::string& to) {
+        text.replace(text.find(from), from.size(), to);
+        return text;
+    };
+    CodexUsageFetcher fetcher;
+    std::wstring error = L"stale";
+    const auto parsed = fetcher.ParseGeminiModelIqJson(scores, metrics, &error);
+    Expect(parsed.success && error.empty() && parsed.errorMessage.empty() && parsed.scores.size() == 5,
+        "gemini parses all models and skips invalid variants");
+    Expect(parsed.updatedAt == L"published" && parsed.benchmarkId == L"round-1",
+        "gemini round metadata");
+    if (parsed.scores.size() == 5) {
+        Expect(parsed.scores[0].score == 150 && parsed.scores[2].label == L"Gemini-3.8 Flash high"
+            && parsed.scores[1].label == L"Gemini 4 Argon high",
+            "gemini sorts score descending then label ascending");
+        const auto& high = parsed.scores[1];
+        Expect(high.model == L"gemini-4-argon" && high.effort == L"high"
+            && high.familyKey == L"gemini" && high.familyLabel == L"Gemini"
+            && high.updatedAt == L"published" && !high.updatedAtDay,
+            "gemini identity family and timestamp");
+        Expect(high.score == 100 && high.status == L"green" && parsed.scores[3].status == L"yellow"
+            && parsed.scores[4].status == L"red", "gemini thresholds and deduplication");
+        Expect(high.hasDuration && high.averageMinutes == 10 && high.hasPrice && high.averagePriceUsd == 10,
+            "gemini sums four distinct tasks without averaging or duplicates");
+        Expect(!parsed.scores[0].hasDuration && !parsed.scores[0].hasPrice,
+            "gemini metrics stay attached to variant id");
+    }
+    const auto noMetrics = fetcher.ParseGeminiModelIqJson(scores, std::nullopt, nullptr);
+    Expect(noMetrics.success && !noMetrics.scores[1].hasDuration && !noMetrics.scores[1].hasPrice,
+        "gemini scores work without metrics");
+    auto changed = replace(scores, "\"published_at\":\"published\",", "");
+    Expect(fetcher.ParseGeminiModelIqJson(changed, std::nullopt, nullptr).updatedAt == L"completed",
+        "gemini completed timestamp fallback");
+    changed = replace(changed, "\"completed_at\":\"completed\",", "");
+    Expect(fetcher.ParseGeminiModelIqJson(changed, std::nullopt, nullptr).updatedAt == L"verified",
+        "gemini verified timestamp fallback");
+    for (const std::string invalid : std::vector<std::string>{" \t\r\n<html>", "{", "[]", "{}",
+        replace(scores, "\"schema\":1", "\"schema\":2"),
+        replace(scores, "\"schema\":1", "\"schema\":\"1\""),
+        replace(scores, "\"score_max\":150", "\"score_max\":149"),
+        replace(scores, "\"round\":{", "\"round\":null,\"unused\":{"),
+        replace(scores, "\"weight\":60", "\"weight\":59"),
+        replace(scores, "\"weight\":60", "\"weight\":-60"),
+        replace(scores, "\"weight\":60", "\"weight\":1e999"),
+        replace(scores, "\"weight\":60", "\"weight\":\"60\""),
+        replace(scores, "\"id\":\"candy\"", "\"id\":\"pelican\""),
+        replace(scores, "\"tasks\":[", "\"tasks\":null,\"unused\":["),
+        replace(scores, "\"models\":[", "\"models\":null,\"unused\":["),
+        replace(scores, "\"models\":[", "\"models\":[],\"unused\":[")}) {
+        error.clear();
+        const auto rejected = fetcher.ParseGeminiModelIqJson(invalid, std::nullopt, &error);
+        Expect(!rejected.success && !error.empty() && error == rejected.errorMessage,
+            "gemini rejects invalid score contract with error");
+    }
+    Expect(fetcher.ParseGeminiModelIqJson(replace(scores, "\"weight\":60", "\"weight\":60.0000000005"),
+        std::nullopt, nullptr).success, "gemini accepts weight sum within tolerance");
+    Expect(!fetcher.ParseGeminiModelIqJson(replace(scores, "\"weight\":60", "\"weight\":60.000000002"),
+        std::nullopt, nullptr).success, "gemini rejects weight sum outside tolerance");
+    for (const std::string invalid : std::vector<std::string>{" \n<html>", "{", "[]", "{}",
+        replace(metrics, "gemini-iq-metrics/1", "gemini-iq-metrics/2"),
+        replace(metrics, "round-1", "round-2"),
+        replace(metrics, "\"items\":[", "\"items\":null,\"unused\":["),
+        replace(metrics, "\"schema\":", "\"score_source_sha256\":\"bad\",\"schema\":"),
+        replace(metrics, "\"schema\":", "\"score_source_sha256\":42,\"schema\":"),
+        replace(metrics, "\"task_id\":\"combined\"", "\"task_id\":\"unknown\"")}) {
+        const auto degraded = fetcher.ParseGeminiModelIqJson(scores, invalid, &error);
+        Expect(degraded.success && error.empty() && !degraded.scores[1].hasDuration
+            && !degraded.scores[1].hasPrice, "gemini invalid metrics preserve scores");
+    }
+    for (const std::string value : {"-1", "null", "\"60\"", "1e999"}) {
+        const auto degraded = fetcher.ParseGeminiModelIqJson(scores,
+            replace(metrics, "\"duration_seconds\":60", "\"duration_seconds\":" + value), nullptr);
+        Expect(degraded.success && !degraded.scores[1].hasDuration,
+            "gemini invalid duration disables duration");
+        const auto badPrice = fetcher.ParseGeminiModelIqJson(scores,
+            replace(metrics, "\"api_equivalent_usd\":1", "\"api_equivalent_usd\":" + value), nullptr);
+        Expect(badPrice.success && !badPrice.scores[1].hasPrice, "gemini invalid price disables price");
+    }
+    const auto durationOnly = fetcher.ParseGeminiModelIqJson(scores,
+        replace(metrics, "\"api_equivalent_usd\":1", "\"other\":1"), nullptr);
+    Expect(durationOnly.scores[1].hasDuration && !durationOnly.scores[1].hasPrice,
+        "gemini missing price preserves duration");
+    const auto priceOnly = fetcher.ParseGeminiModelIqJson(scores,
+        replace(metrics, "\"duration_seconds\":60", "\"other\":60"), nullptr);
+    Expect(!priceOnly.scores[1].hasDuration && priceOnly.scores[1].hasPrice,
+        "gemini missing duration preserves price");
+    const auto zero = fetcher.ParseGeminiModelIqJson(scores,
+        replace(replace(metrics, "\"duration_seconds\":60", "\"duration_seconds\":0"),
+            "\"api_equivalent_usd\":1", "\"api_equivalent_usd\":0"), nullptr);
+    Expect(zero.scores[1].hasDuration && zero.scores[1].averageMinutes == 9
+        && zero.scores[1].hasPrice && zero.scores[1].averagePriceUsd == 9,
+        "gemini zero metrics are valid");
+    std::string hash = Sha256HexUtf8(scores);
+    for (char& ch : hash) if (ch >= 'a' && ch <= 'f') ch = static_cast<char>(ch - 'a' + 'A');
+    for (const auto& digest : {hash, std::string()}) {
+        const auto verified = fetcher.ParseGeminiModelIqJson(scores,
+            replace(metrics, "\"schema\":", "\"score_source_sha256\":\"" + digest + "\",\"schema\":"), nullptr);
+        Expect(verified.success && verified.scores[1].hasDuration && verified.scores[1].hasPrice,
+            "gemini accepts uppercase or empty source hash");
+    }
+    const auto overflow = fetcher.ParseGeminiModelIqJson(scores,
+        replace(replace(metrics, "\"duration_seconds\":60", "\"duration_seconds\":1.7e308"),
+            "\"duration_seconds\":120", "\"duration_seconds\":1.7e308"), nullptr);
+    Expect(overflow.success && !overflow.scores[1].hasDuration && overflow.scores[1].hasPrice,
+        "gemini duration overflow preserves independent price");
+
+    ModelIqSnapshot gpt;
+    gpt.success = true;
+    ModelIqScore gptScore;
+    gptScore.model = L"gpt-6-sol";
+    gptScore.effort = L"high";
+    gptScore.label = L"GPT-6 Sol high";
+    gptScore.score = 100;
+    gpt.scores = {gptScore, parsed.scores[1]};
+    const auto merged = MergeModelIqSnapshots(gpt, parsed, RadarMetricKind::VisualSpatial);
+    Expect(merged.success && merged.kind == RadarMetricKind::VisualSpatial && merged.scores.size() == 6,
+        "merge combines and deduplicates both sources");
+    Expect(merged.scores[0].score == 150 && merged.scores[1].label == L"GPT-6 Sol high",
+        "merge sorts scores and tied labels");
+    ModelIqSnapshot failed;
+    failed.errorMessage = L"GPT failed";
+    failed.scores = {gptScore};
+    Expect(MergeModelIqSnapshots(failed, parsed, RadarMetricKind::SoftwareEngineering).scores.size() == 5,
+        "merge ignores failed source scores");
+    Expect(MergeModelIqSnapshots(gpt, failed, RadarMetricKind::SoftwareEngineering).success,
+        "merge retains GPT when Gemini fails");
+    Expect(MergeModelIqSnapshots(failed, parsed, RadarMetricKind::SoftwareEngineering).errorMessage.empty(),
+        "merge success clears source errors");
+    ModelIqSnapshot otherFailed;
+    otherFailed.errorMessage = L"Gemini failed";
+    const auto bothFailed = MergeModelIqSnapshots(failed, otherFailed, RadarMetricKind::VisualSpatial);
+    Expect(!bothFailed.success && bothFailed.errorMessage == L"GPT failed; Gemini failed"
+        && bothFailed.kind == RadarMetricKind::VisualSpatial, "merge concatenates errors cleanly");
+    Expect(MergeModelIqSnapshots({}, failed, RadarMetricKind::SoftwareEngineering).errorMessage == L"GPT failed",
+        "merge omits empty errors");
+    ModelIqSnapshot emptySuccess;
+    emptySuccess.success = true;
+    Expect(!MergeModelIqSnapshots(emptySuccess, {}, RadarMetricKind::SoftwareEngineering).success,
+        "merge rejects empty successful sources");
+    Expect(ModelNameMatchesQuery(L"gemini-4-argon", L"Gemini 4 Argon high", L"high", L"ARGON"),
+        "gemini name query ignores case");
+    Expect(ModelNameMatchesQuery(L"gemini-3.8-flash", L"Gemini 3.8 Flash high", L"high", L"luna flash"),
+        "gemini name query OR terms");
+    Expect(!ModelNameMatchesQuery(L"gemini-4-argon", L"Gemini 4 Argon high", L"high", L"high"),
+        "gemini name query excludes effort");
+}
+
 void TestModelNameQuery() {
     Expect(ModelNameMatchesQuery(L"gpt-6-sol", L"GPT-6 Sol ultra", L"ultra", L""), "empty query keeps every model");
     Expect(ModelNameMatchesQuery(L"gpt-6-sol", L"GPT-6 Sol ultra", L"ultra", L"   "), "blank query keeps every model");
@@ -332,6 +546,7 @@ int main() {
     TestProxyAndUpdate();
     TestPkce();
     TestModelNameQuery();
+    TestGeminiModelIq();
     std::cout << "failures=" << gFailures << "\n";
     return gFailures == 0 ? 0 : 1;
 }

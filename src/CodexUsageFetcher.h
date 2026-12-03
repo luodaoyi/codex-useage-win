@@ -106,6 +106,11 @@ struct ModelIqSnapshot {
     std::vector<ModelIqScore> scores;
 };
 
+std::optional<std::string> ExtractGeminiMetricsPathFromJs(const std::string& jsText);
+std::string Sha256HexUtf8(const std::string& bytes);
+ModelIqSnapshot MergeModelIqSnapshots(
+    const ModelIqSnapshot& gptSnapshot, const ModelIqSnapshot& geminiSnapshot, RadarMetricKind kind);
+
 class CodexUsageFetcher {
 public:
     struct AuthCredentials {
@@ -140,6 +145,9 @@ public:
     UsageSnapshot Fetch(const std::wstring& authPath) const;
     ReleaseVersionInfo FetchLatestRelease() const;
     ModelIqSnapshot FetchModelIq(RadarMetricKind kind) const;
+    ModelIqSnapshot ParseGeminiModelIqJson(
+        const std::string& scoreJsonText, const std::optional<std::string>& metricsJsonText,
+        std::wstring* errorMessage) const;
 
     // Force OAuth refresh and write tokens back to this account's file.
     TokenRefreshResult ForceRefreshAuthTokens(const std::wstring& authPath) const;

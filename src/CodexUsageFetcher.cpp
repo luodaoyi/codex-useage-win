@@ -7,6 +7,7 @@
 #include <Windows.h>
 #include <Shlwapi.h>
 #include <wincrypt.h>
+#include <bcrypt.h>
 #include <winhttp.h>
 
 #include <algorithm>
@@ -15,6 +16,9 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <limits>
+#include <regex>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -1240,22 +1244,290 @@ ReleaseVersionInfo CodexUsageFetcher::FetchLatestRelease() const {
     return info;
 }
 
-ModelIqSnapshot CodexUsageFetcher::FetchModelIq(RadarMetricKind kind) const {
+std::optional<std::string> ExtractGeminiMetricsPathFromJs(const std::string& jsText) {
+    static const std::regex assignment(R"(\bMETRICS_URL\s*=\s*(['"])([^'"]*)\1)");
+    std::smatch match;
+    if (!std::regex_search(jsText, match, assignment)) return std::nullopt;
+    const std::string path = match[2].str();
+    if (path.empty() || path[0] != '/' || path.compare(0, 2, "//") == 0
+        || path.size() < 5 || path.compare(path.size() - 5, 5, ".json") != 0
+        || std::any_of(path.begin(), path.end(), [](unsigned char ch) {
+            return std::isspace(ch) || std::iscntrl(ch);
+        })) return std::nullopt;
+    return path;
+}
+
+std::string Sha256HexUtf8(const std::string& bytes) {
+    struct Handles {
+        BCRYPT_ALG_HANDLE algorithm = nullptr;
+        BCRYPT_HASH_HANDLE hash = nullptr;
+        ~Handles() {
+            if (hash != nullptr) BCryptDestroyHash(hash);
+            if (algorithm != nullptr) BCryptCloseAlgorithmProvider(algorithm, 0);
+        }
+    } handles;
+    if (BCryptOpenAlgorithmProvider(&handles.algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0
+        || BCryptCreateHash(handles.algorithm, &handles.hash, nullptr, 0, nullptr, 0, 0) < 0) {
+        throw std::runtime_error("SHA-256 initialization failed");
+    }
+    for (size_t offset = 0; offset < bytes.size();) {
+        const ULONG size = static_cast<ULONG>(
+            std::min(bytes.size() - offset, static_cast<size_t>(std::numeric_limits<ULONG>::max())));
+        if (BCryptHashData(handles.hash,
+            reinterpret_cast<PUCHAR>(const_cast<char*>(bytes.data() + offset)), size, 0) < 0) {
+            throw std::runtime_error("SHA-256 update failed");
+        }
+        offset += size;
+    }
+    unsigned char digest[32];
+    if (BCryptFinishHash(handles.hash, digest, sizeof(digest), 0) < 0) {
+        throw std::runtime_error("SHA-256 finish failed");
+    }
+    const char* hex = "0123456789abcdef";
+    std::string result;
+    result.reserve(64);
+    for (unsigned char byte : digest) {
+        result += hex[byte >> 4];
+        result += hex[byte & 15];
+    }
+    return result;
+}
+
+ModelIqSnapshot MergeModelIqSnapshots(
+    const ModelIqSnapshot& gptSnapshot, const ModelIqSnapshot& geminiSnapshot, RadarMetricKind kind) {
+    ModelIqSnapshot result;
+    result.kind = kind;
+    std::map<std::wstring, ModelIqScore> unique;
+    for (const ModelIqSnapshot* source : {&gptSnapshot, &geminiSnapshot}) {
+        if (!source->success) continue;
+        if (result.updatedAt.empty()) result.updatedAt = source->updatedAt;
+        if (result.benchmarkId.empty()) result.benchmarkId = source->benchmarkId;
+        for (const auto& score : source->scores) unique.emplace(ModelIqDedupKey(score), score);
+    }
+    for (auto& entry : unique) result.scores.push_back(std::move(entry.second));
+    std::sort(result.scores.begin(), result.scores.end(),
+        [](const ModelIqScore& left, const ModelIqScore& right) {
+            return left.score != right.score ? left.score > right.score : left.label < right.label;
+        });
+    result.success = (gptSnapshot.success || geminiSnapshot.success) && !result.scores.empty();
+    if (!result.success) {
+        for (const ModelIqSnapshot* source : {&gptSnapshot, &geminiSnapshot}) {
+            if (source->errorMessage.empty()) continue;
+            if (!result.errorMessage.empty()) result.errorMessage += L"; ";
+            result.errorMessage += source->errorMessage;
+        }
+    }
+    return result;
+}
+
+ModelIqSnapshot CodexUsageFetcher::ParseGeminiModelIqJson(
+    const std::string& scoreJsonText, const std::optional<std::string>& metricsJsonText,
+    std::wstring* errorMessage) const {
     ModelIqSnapshot snapshot;
-    snapshot.kind = kind;
-    std::wstring error;
-    const auto json = HttpGetCodexRadarMetricsJson(
-        L"codexradar.com", L"/data/codex-four-task-results.json", &error);
-    if (!json.has_value()) {
-        snapshot.errorMessage = error;
+    if (errorMessage != nullptr) errorMessage->clear();
+    const auto fail = [&](const std::wstring& message) {
+        snapshot.errorMessage = message;
+        if (errorMessage != nullptr) *errorMessage = message;
         return snapshot;
+    };
+    const auto isHtml = [](const std::string& text) {
+        const auto first = std::find_if_not(text.begin(), text.end(),
+            [](unsigned char ch) { return std::isspace(ch); });
+        return first != text.end() && *first == '<';
+    };
+    const auto stringField = [](const jsonlite::Value& node, const char* key) {
+        const auto* value = node.Find(key);
+        const auto text = value != nullptr ? value->AsString() : std::nullopt;
+        return text.has_value() ? std::string(*text) : std::string();
+    };
+    const auto numberField = [](const jsonlite::Value& node, const char* key) -> std::optional<double> {
+        const auto* value = node.Find(key);
+        const auto number = value != nullptr ? value->AsNumber() : std::nullopt;
+        return number.has_value() && std::isfinite(*number) ? number : std::nullopt;
+    };
+    const auto isTask = [](const std::string& id) {
+        return id == "combined" || id == "pompeii" || id == "pelican" || id == "candy";
+    };
+    if (isHtml(scoreJsonText)) return fail(L"GeminiRadar returned HTML instead of JSON");
+    jsonlite::Parser parser(scoreJsonText);
+    const auto root = parser.Parse();
+    if (!root.has_value()) return fail(L"GeminiRadar JSON parse failed: " + Utf8ToWide(parser.Error()));
+    const auto* round = root->Find("round");
+    const auto* tasksNode = root->Find("tasks");
+    const auto* tasks = tasksNode != nullptr ? tasksNode->AsArray() : nullptr;
+    const auto* modelsNode = root->Find("models");
+    const auto* models = modelsNode != nullptr ? modelsNode->AsArray() : nullptr;
+    if (numberField(*root, "schema") != 1.0 || round == nullptr || !round->IsObject()
+        || numberField(*round, "score_max") != 150.0 || tasks == nullptr || models == nullptr) {
+        return fail(L"GeminiRadar scoring contract mismatch");
     }
-    snapshot = ParseModelIqJson(*json, &error);
-    snapshot.kind = kind;
-    if (!snapshot.success) {
-        snapshot.errorMessage = error;
+    std::map<std::string, double> weights;
+    double totalWeight = 0.0;
+    for (const auto& task : *tasks) {
+        const auto id = stringField(task, "id");
+        const auto weight = numberField(task, "weight");
+        if (!isTask(id) || !weight.has_value() || *weight < 0.0
+            || !weights.emplace(id, *weight).second) {
+            return fail(L"GeminiRadar task weights mismatch");
+        }
+        totalWeight += *weight;
     }
-    return snapshot;
+    if (weights.size() != 4 || !std::isfinite(totalWeight) || std::abs(totalWeight - 150.0) > 1e-9) {
+        return fail(L"GeminiRadar task weights mismatch");
+    }
+    const auto roundId = stringField(*round, "id");
+    snapshot.benchmarkId = Utf8ToWide(roundId);
+    for (const auto* key : {"published_at", "completed_at", "verified_at"}) {
+        snapshot.updatedAt = Utf8ToWide(stringField(*round, key));
+        if (!snapshot.updatedAt.empty()) break;
+    }
+
+    using TaskMetrics = std::pair<std::optional<double>, std::optional<double>>;
+    std::map<std::string, std::map<std::string, TaskMetrics>> metrics;
+    if (metricsJsonText.has_value() && !isHtml(*metricsJsonText)) {
+        jsonlite::Parser metricsParser(*metricsJsonText);
+        const auto metricsRoot = metricsParser.Parse();
+        if (metricsRoot.has_value()
+            && stringField(*metricsRoot, "schema") == "gemini-iq-metrics/1"
+            && stringField(*metricsRoot, "round_id") == roundId) {
+            bool matches = true;
+            const auto* hashNode = metricsRoot->Find("score_source_sha256");
+            if (hashNode != nullptr) {
+                const auto hashText = hashNode->AsString();
+                matches = hashText.has_value();
+                if (matches && !hashText->empty()) {
+                    std::string hash(*hashText);
+                    for (char& ch : hash) {
+                        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                    }
+                    try {
+                        matches = hash == Sha256HexUtf8(scoreJsonText);
+                    } catch (const std::exception&) {
+                        // Metrics are optional; a hash failure must not discard valid scores.
+                        matches = false;
+                    }
+                }
+            }
+            const auto* itemsNode = metricsRoot->Find("items");
+            const auto* items = itemsNode != nullptr ? itemsNode->AsArray() : nullptr;
+            if (matches && items != nullptr) {
+                for (const auto& item : *items) {
+                    const auto variant = stringField(item, "variant_id");
+                    const auto task = stringField(item, "task_id");
+                    if (variant.empty() || !isTask(task)) continue;
+                    auto duration = numberField(item, "duration_seconds");
+                    auto price = numberField(item, "api_equivalent_usd");
+                    if (duration.has_value() && *duration < 0.0) duration.reset();
+                    if (price.has_value() && *price < 0.0) price.reset();
+                    metrics[variant].emplace(task, TaskMetrics{duration, price});
+                }
+            }
+        }
+    }
+    std::map<std::wstring, ModelIqScore> unique;
+    for (const auto& model : *models) {
+        const auto modelId = stringField(model, "id");
+        const auto* variantsNode = model.Find("variants");
+        const auto* variants = variantsNode != nullptr ? variantsNode->AsArray() : nullptr;
+        if (modelId.empty() || variants == nullptr) continue;
+        const auto name = stringField(model, "name");
+        const auto displayName = name.empty() ? FormatRadarModelLabel(modelId, "") : Utf8ToWide(name);
+        const auto familyKey = ExtractRadarFamilyKey(modelId);
+        for (const auto& variant : *variants) {
+            const auto id = stringField(variant, "id");
+            const auto effort = stringField(variant, "effort");
+            const auto value = numberField(variant, "score");
+            if (id.empty() || effort.empty() || !value.has_value() || *value < 0.0 || *value > 150.0) continue;
+            ModelIqScore score;
+            score.model = Utf8ToWide(modelId);
+            score.effort = Utf8ToWide(effort);
+            score.label = displayName + L" " + score.effort;
+            score.familyKey = Utf8ToWide(familyKey);
+            score.familyLabel = FormatRadarModelLabel(familyKey, "");
+            score.score = *value;
+            score.status = *value >= 100.0 ? L"green" : *value >= 85.0 ? L"yellow" : L"red";
+            score.updatedAt = snapshot.updatedAt;
+            score.updatedAtDay = false;
+            const auto found = metrics.find(id);
+            if (found != metrics.end() && found->second.size() == 4) {
+                bool durationComplete = true;
+                bool priceComplete = true;
+                double seconds = 0.0;
+                double usd = 0.0;
+                for (const auto& entry : found->second) {
+                    const auto& values = entry.second;
+                    durationComplete = durationComplete && values.first.has_value();
+                    priceComplete = priceComplete && values.second.has_value();
+                    if (values.first.has_value()) seconds += *values.first;
+                    if (values.second.has_value()) usd += *values.second;
+                }
+                score.hasDuration = durationComplete && std::isfinite(seconds);
+                score.hasPrice = priceComplete && std::isfinite(usd);
+                if (score.hasDuration) score.averageMinutes = seconds / 60.0;
+                if (score.hasPrice) score.averagePriceUsd = usd;
+            }
+            unique.emplace(ModelIqDedupKey(score), std::move(score));
+        }
+    }
+    for (auto& entry : unique) snapshot.scores.push_back(std::move(entry.second));
+    if (snapshot.scores.empty()) return fail(L"GeminiRadar models have no valid scores");
+    snapshot.success = true;
+    return MergeModelIqSnapshots({}, snapshot, snapshot.kind);
+}
+
+ModelIqSnapshot CodexUsageFetcher::FetchModelIq(RadarMetricKind kind) const {
+    std::future<ModelIqSnapshot> pending[2];
+    ModelIqSnapshot results[2];
+    for (int source = 0; source < 2; ++source) {
+        try {
+            pending[source] = std::async(std::launch::async, [this, source] {
+                ModelIqSnapshot snapshot;
+                std::wstring error;
+                const auto scores = HttpGetCodexRadarMetricsJson(
+                    source == 0 ? L"codexradar.com" : L"geminiradar.com",
+                    source == 0 ? L"/data/codex-four-task-results.json" : L"/model-iq-data.json",
+                    &error);
+                if (!scores.has_value()) {
+                    snapshot.errorMessage = error;
+                    return snapshot;
+                }
+                if (source == 0) {
+                    snapshot = ParseModelIqJson(*scores, &error);
+                    if (!snapshot.success) snapshot.errorMessage = error;
+                    return snapshot;
+                }
+                std::optional<std::string> metrics;
+                try {
+                    const auto js = HttpGetCodexRadarMetricsJson(
+                        L"geminiradar.com", L"/assets/model-iq.js", &error);
+                    if (js.has_value()) {
+                        const auto path = ExtractGeminiMetricsPathFromJs(*js);
+                        if (path.has_value()) {
+                            const auto widePath = Utf8ToWide(*path);
+                            metrics = HttpGetCodexRadarMetricsJson(L"geminiradar.com", widePath.c_str(), &error);
+                        }
+                    }
+                } catch (const std::exception&) {
+                    // Optional metrics failures leave score parsing available.
+                }
+                return ParseGeminiModelIqJson(*scores, metrics, &error);
+            });
+        } catch (const std::exception& exception) {
+            results[source].errorMessage = Utf8ToWide(exception.what());
+        }
+    }
+    // Consume each future independently so one failed source cannot skip joining the other.
+    for (int source = 0; source < 2; ++source) {
+        if (!pending[source].valid()) continue;
+        try {
+            results[source] = pending[source].get();
+        } catch (const std::exception& exception) {
+            results[source].errorMessage = Utf8ToWide(exception.what());
+        } catch (...) {
+            results[source].errorMessage = L"Radar request failed with an unknown exception";
+        }
+    }
+    return MergeModelIqSnapshots(results[0], results[1], kind);
 }
 
 

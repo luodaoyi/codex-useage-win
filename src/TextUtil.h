@@ -155,12 +155,16 @@ inline COLORREF SeriesModelColor(int index, bool lightTheme) {
     static const COLORREF lightColors[] = {
         RGB(0, 70, 200), RGB(195, 105, 0), RGB(105, 45, 200), RGB(0, 115, 35),
         RGB(180, 20, 135), RGB(0, 125, 130), RGB(105, 130, 0), RGB(190, 25, 40),
+        RGB(120, 70, 20), RGB(15, 100, 165), RGB(155, 50, 95), RGB(40, 130, 90),
+        RGB(85, 85, 175), RGB(170, 95, 45), RGB(25, 115, 100), RGB(145, 35, 165),
     };
     static const COLORREF darkColors[] = {
         RGB(90, 140, 255), RGB(255, 170, 40), RGB(174, 140, 255), RGB(90, 220, 120),
         RGB(255, 125, 200), RGB(60, 220, 240), RGB(220, 235, 110), RGB(255, 95, 95),
+        RGB(245, 195, 125), RGB(115, 200, 255), RGB(255, 155, 160), RGB(120, 235, 175),
+        RGB(190, 170, 255), RGB(255, 190, 95), RGB(100, 225, 200), RGB(235, 145, 255),
     };
-    if (n < 8) {
+    if (n < 16) {
         return lightTheme ? lightColors[n] : darkColors[n];
     }
     if (lightTheme) {

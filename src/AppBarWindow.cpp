@@ -364,18 +364,37 @@ bool AppBarWindow::Create(const wchar_t* options) {
         if (arguments.find(L"--radar") != std::wstring::npos) {
             showModelScores_ = true;
             modelScores_.success = true;
-            for (int i = 0; i < 6; ++i) {
+            const struct {
+                const wchar_t* label;
+                const wchar_t* model;
+                const wchar_t* familyKey;
+                const wchar_t* familyLabel;
+                const wchar_t* effort;
+                double score;
+                double minutes;
+                double usd;
+            } demoRows[] = {
+                {L"GPT-6.2 Sol max", L"gpt-6.2-sol", L"gpt", L"GPT", L"max", 137.18, 39.3, 1.42},
+                {L"Gemini 4 Carbon high", L"gemini-4-carbon", L"gemini", L"Gemini", L"high", 137.18, 92.7, 9.99},
+                {L"Gemini 4 Neon medium", L"gemini-4-neon", L"gemini", L"Gemini", L"medium", 137.18, 17.1, 2.04},
+                {L"Gemini 4 Hydrogen xhigh", L"gemini-4-hydrogen", L"gemini", L"Gemini", L"xhigh", 137.18, 36.6, 2.54},
+                {L"GPT-6.1 Sol xhigh", L"gpt-6.1-sol", L"gpt", L"GPT", L"xhigh", 131.50, 22.4, 0.96},
+                {L"Gemini 4 Neon low", L"gemini-4-neon", L"gemini", L"Gemini", L"low", 112.16, 11.0, 1.30},
+            };
+            for (const auto& demo : demoRows) {
                 ModelIqScore score;
-                score.label = std::wstring(L"GPT demo ") + std::to_wstring(i + 1);
-                score.model = score.label;
-                score.familyKey = L"gpt";
-                score.effort = i % 2 ? L"high" : L"xhigh";
-                score.score = 142.5 - i * 4.3;
-                score.averagePriceUsd = 0.83 + i * 0.42;
-                score.hasPrice = score.hasDuration = true;
-                score.averageMinutes = 8.2 + i * 1.5;
-                score.status = i < 3 ? L"green" : L"yellow";
-                score.updatedAt = L"2026-11-12T08:00:00Z";
+                score.label = demo.label;
+                score.model = demo.model;
+                score.familyKey = demo.familyKey;
+                score.familyLabel = demo.familyLabel;
+                score.effort = demo.effort;
+                score.score = demo.score;
+                score.averagePriceUsd = demo.usd;
+                score.hasPrice = true;
+                score.averageMinutes = demo.minutes;
+                score.hasDuration = true;
+                score.status = score.score >= 100.0 ? L"green" : L"yellow";
+                score.updatedAt = L"2026-12-03T00:50:35+08:00";
                 modelScores_.scores.push_back(score);
             }
         }
@@ -1118,7 +1137,9 @@ std::vector<AppBarWindow::ModelScoreFilterChip> AppBarWindow::BuildModelScoreFil
     int x = left;
     int y = top;
     auto addChip = [&](const std::wstring& key, const std::wstring& label) {
-        const int textW = std::max(ScaleForDpi(hwnd_, 12), static_cast<int>(label.size()) * ScaleForDpi(hwnd_, 7));
+        const int measuredW = textFormatFoot_ ? MeasureTextWidthPx(textFormatFoot_.Get(), label) : 0;
+        const int fallbackW = static_cast<int>(label.size()) * ScaleForDpi(hwnd_, 8);
+        const int textW = std::max(ScaleForDpi(hwnd_, 16), std::max(measuredW, fallbackW));
         const int chipW = textW + padX * 2;
         if (x > left && x + chipW > right) {
             x = left;
@@ -1144,6 +1165,13 @@ int AppBarWindow::GetModelScoresPanelHeight() const {
         return 0;
     }
 
+    RECT clientRect = {};
+    GetClientRect(hwnd_, &clientRect);
+    int innerWidth = RectWidth(clientRect) - ScaleForDpi(hwnd_, kHorizontalPadding * 2 + 16);
+    if (innerWidth <= 0) {
+        innerWidth = GetMinimumWidgetWidth() - ScaleForDpi(hwnd_, kHorizontalPadding * 2 + 16);
+    }
+    const int filterH = GetModelScoreFilterBandHeight(std::max(1, innerWidth));
     const int rows = GetModelScoresVisibleRowCount();
     const int gap = ScaleForDpi(hwnd_, 6);
     const int pad = ScaleForDpi(hwnd_, 4);
@@ -1151,7 +1179,7 @@ int AppBarWindow::GetModelScoresPanelHeight() const {
     const int midGap = ScaleForDpi(hwnd_, 4);
     const int pagerH = ScaleForDpi(hwnd_, 18);
     const int queryH = ModelScoreQueryRowHeight();
-    return gap + pad + queryH + midGap + rowH * (rows + 1) + midGap + pagerH + pad;
+    return gap + pad + queryH + midGap + filterH + midGap + rowH * (rows + 1) + midGap + pagerH + pad;
 }
 
 bool AppBarWindow::IsModelScoreFamilySelected(const std::wstring& familyKey) const {
@@ -1162,8 +1190,12 @@ bool AppBarWindow::IsModelScoreFamilySelected(const std::wstring& familyKey) con
         != selectedModelFamilyKeys_.end();
 }
 
-bool AppBarWindow::MatchesModelScoreFamily(const ModelIqScore&) const {
-    return true;
+bool AppBarWindow::MatchesModelScoreFamily(const ModelIqScore& score) const {
+    if (selectedModelFamilyKeys_.empty()) {
+        return true;
+    }
+    return std::find(selectedModelFamilyKeys_.begin(), selectedModelFamilyKeys_.end(), score.familyKey)
+        != selectedModelFamilyKeys_.end();
 }
 
 bool AppBarWindow::MatchesModelScoreFilters(const ModelIqScore& score) const {
@@ -1207,7 +1239,7 @@ void AppBarWindow::EnsureModelScoreQueryEdit() {
             const HGDIOBJ old = SelectObject(dc, reinterpret_cast<HFONT>(SendMessageW(edit, WM_GETFONT, 0, 0)));
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, self->lightTheme_ ? RGB(53, 65, 83) : RGB(216, 224, 235));
-            DrawTextW(dc, self->LocalizeText(L"Filter names, e.g. flash or luna", L"过滤模型名，如 flash 或 luna"), -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            DrawTextW(dc, self->LocalizeText(L"Filter names, e.g. carbon or sol", L"过滤模型名，如 carbon 或 sol"), -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             SelectObject(dc, old);
             ReleaseDC(edit, dc);
         }
@@ -1315,8 +1347,22 @@ std::vector<std::pair<std::wstring, std::wstring>> AppBarWindow::ListModelScoreF
             families.emplace_back(score.familyKey, score.familyLabel.empty() ? score.familyKey : score.familyLabel);
         }
     }
+    auto familyRank = [](const std::wstring& key) {
+        if (key == L"gpt") {
+            return 0;
+        }
+        if (key == L"gemini") {
+            return 1;
+        }
+        return 2;
+    };
     std::sort(families.begin(), families.end(),
-        [](const std::pair<std::wstring, std::wstring>& lhs, const std::pair<std::wstring, std::wstring>& rhs) {
+        [&](const std::pair<std::wstring, std::wstring>& lhs, const std::pair<std::wstring, std::wstring>& rhs) {
+            const int rankL = familyRank(lhs.first);
+            const int rankR = familyRank(rhs.first);
+            if (rankL != rankR) {
+                return rankL < rankR;
+            }
             if (lhs.second != rhs.second) {
                 return lhs.second < rhs.second;
             }
@@ -1374,15 +1420,10 @@ void AppBarWindow::ToggleModelScoreFamily(const std::wstring& familyKey) {
             return;
         }
         selectedModelFamilyKeys_.clear();
+    } else if (selectedModelFamilyKeys_.size() == 1 && selectedModelFamilyKeys_[0] == familyKey) {
+        selectedModelFamilyKeys_.clear();
     } else {
-        auto it = std::find(selectedModelFamilyKeys_.begin(), selectedModelFamilyKeys_.end(), familyKey);
-        if (selectedModelFamilyKeys_.empty()) {
-            selectedModelFamilyKeys_.push_back(familyKey);
-        } else if (it == selectedModelFamilyKeys_.end()) {
-            selectedModelFamilyKeys_.push_back(familyKey);
-        } else {
-            selectedModelFamilyKeys_.erase(it);
-        }
+        selectedModelFamilyKeys_ = { familyKey };
     }
     modelScoresPage_ = 0;
     SaveSettings();
@@ -1601,7 +1642,30 @@ void AppBarWindow::LoadSettings() {
     taskbarMode_ = GetPrivateProfileIntW(L"layout", L"taskbar_mode", 0, path.c_str()) != 0;
     showModelScores_ = GetPrivateProfileIntW(L"layout", L"show_model_scores", 0, path.c_str()) != 0;
     modelScoreKind_ = RadarMetricKind::SoftwareEngineering;
+    wchar_t familyList[1024] = {};
+    GetPrivateProfileStringW(L"layout", L"model_score_families", L"", familyList, 1024, path.c_str());
     selectedModelFamilyKeys_.clear();
+    const std::wstring familyText = familyList;
+    size_t familyStart = 0;
+    while (familyStart <= familyText.size()) {
+        const size_t comma = std::min(familyText.find(L',', familyStart), familyText.size());
+        std::wstring key = familyText.substr(familyStart, comma - familyStart);
+        while (!key.empty() && (key.front() == L' ' || key.front() == L'\t')) {
+            key.erase(key.begin());
+        }
+        while (!key.empty() && (key.back() == L' ' || key.back() == L'\t')) {
+            key.pop_back();
+        }
+        if (!key.empty()
+            && std::find(selectedModelFamilyKeys_.begin(), selectedModelFamilyKeys_.end(), key)
+                == selectedModelFamilyKeys_.end()) {
+            selectedModelFamilyKeys_.push_back(key);
+        }
+        if (comma == familyText.size()) {
+            break;
+        }
+        familyStart = comma + 1;
+    }
     if (taskbarMode_) {
         simpleMode_ = false;
     }
@@ -2754,7 +2818,7 @@ void AppBarWindow::OnModelScoresUpdated(ModelIqSnapshot* snapshot) {
     modelScoresInFlight_ = false;
     if (snapshot != nullptr && showModelScores_ && snapshot->kind == modelScoreKind_) {
         modelScores_ = *snapshot;
-        if (!selectedModelFamilyKeys_.empty()) {
+        if (modelScores_.success && !selectedModelFamilyKeys_.empty()) {
             const std::vector<std::pair<std::wstring, std::wstring>> families = ListModelScoreFamilies();
             std::vector<std::wstring> kept;
             for (const std::wstring& key : selectedModelFamilyKeys_) {
@@ -3123,9 +3187,10 @@ void AppBarWindow::PaintContent(const RECT& outerRect) {
         const int rows = GetModelScoresVisibleRowCount();
         const int filterInnerLeft = left + innerPad;
         const int filterInnerRight = right - innerPad;
+        const int filterH = GetModelScoreFilterBandHeight(std::max(1, filterInnerRight - filterInnerLeft));
         const int queryH = ModelScoreQueryRowHeight();
         const int tableH = rowH * (rows + 1);
-        const int boxH = pad + queryH + midGap + tableH + midGap + pagerH + pad;
+        const int boxH = pad + queryH + midGap + filterH + midGap + tableH + midGap + pagerH + pad;
         RECT box = MakeRect(left, top + gap, right, top + gap + boxH);
         const COLORREF cardBg = lightTheme_ ? RGB(248, 249, 248) : RGB(34, 39, 36);
         const COLORREF headerBg = lightTheme_ ? RGB(236, 240, 237) : RGB(44, 52, 47);
@@ -3152,11 +3217,27 @@ void AppBarWindow::PaintContent(const RECT& outerRect) {
 
         const int queryTop = box.top + pad;
         PlaceModelScoreQueryEdit(MakeRect(filterInnerLeft, queryTop, filterInnerRight, queryTop + queryH));
-        modelScoreFilterChips_.clear();
+        const int filterTop = queryTop + queryH + midGap;
+        modelScoreFilterChips_ = BuildModelScoreFilterChips(filterInnerLeft, filterTop, filterInnerRight);
+        const COLORREF chipSelectedBg = lightTheme_ ? RGB(224, 246, 239) : RGB(31, 58, 46);
+        const COLORREF chipSelectedText = lightTheme_ ? RGB(21, 148, 78) : RGB(118, 216, 163);
+        const COLORREF chipSelectedBorder = lightTheme_ ? RGB(132, 208, 166) : RGB(62, 132, 96);
+        for (const ModelScoreFilterChip& chip : modelScoreFilterChips_) {
+            const float chipRadius = static_cast<float>(std::max(1, RectHeight(chip.rect) / 2));
+            if (chip.selected) {
+                fillRound(chip.rect, chipSelectedBg, chipRadius);
+                strokeRound(chip.rect, chipSelectedBorder, chipRadius);
+            } else {
+                strokeRound(chip.rect, border, chipRadius);
+            }
+            drawTextBlock(textFormatFoot_.Get(), chip.label, chip.rect,
+                chip.selected ? chipSelectedText : textSecondary,
+                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP, true);
+        }
 
         const int tableLeft = box.left + 1;
         const int tableRight = box.right - 1;
-        const int tableTop = queryTop + queryH + midGap;
+        const int tableTop = filterTop + filterH + midGap;
         const int tableBottom = tableTop + tableH;
         const int updatedLeft = tableRight - updatedColW;
         const int costLeft = updatedLeft - costColW;
