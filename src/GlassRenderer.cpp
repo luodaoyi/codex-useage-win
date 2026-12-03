@@ -312,6 +312,10 @@ HRESULT GlassRenderer::Capture() {
         retryAt_ = GetTickCount64() + 1000;
         return hr;
     }
+    if (!resource || info.LastPresentTime.QuadPart == 0) {
+        HRESULT release = capture_->ReleaseFrame();
+        return FAILED(release) ? release : S_FALSE;
+    }
     hr = CopyDesktopFrame(resource.Get());
     HRESULT release = capture_->ReleaseFrame();
     return FAILED(hr) ? hr : release;
@@ -360,21 +364,32 @@ HRESULT GlassRenderer::CaptureBackdropOnce() {
     if (!device_ || !output_) return E_UNEXPECTED;
     // A failed pulse is retried by DrawBackdrop after the existing backoff.
     retryAt_ = GetTickCount64() + 1000;
-    if (scope.visible) {
-        if (!SetWindowExcluded(window_, true)) return HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
-        if (extraExcluded_ && !SetWindowExcluded(extraExcluded_, true))
-            return HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
-        HRESULT hr = DwmFlush();
-        if (FAILED(hr)) return hr;
-    }
     if (!capture_) {
         HRESULT hr = output_->DuplicateOutput(device_.Get(), &capture_);
         if (FAILED(hr)) return hr;
     }
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    if (scope.visible) {
+        // Drain the queued frame before excluding the windows.
         DXGI_OUTDUPL_FRAME_INFO info{};
         ComPtr<IDXGIResource> resource;
-        HRESULT hr = capture_->AcquireNextFrame(120, &info, &resource);
+        HRESULT hr = capture_->AcquireNextFrame(0, &info, &resource);
+        if (SUCCEEDED(hr)) {
+            HRESULT released = capture_->ReleaseFrame();
+            if (FAILED(released)) return released;
+        } else if (hr != DXGI_ERROR_WAIT_TIMEOUT) {
+            capture_.Reset();
+            return hr;
+        }
+        if (!SetWindowExcluded(window_, true)) return HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
+        if (extraExcluded_ && !SetWindowExcluded(extraExcluded_, true))
+            return HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
+        hr = DwmFlush();
+        if (FAILED(hr)) return hr;
+    }
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        DXGI_OUTDUPL_FRAME_INFO info{};
+        ComPtr<IDXGIResource> resource;
+        HRESULT hr = capture_->AcquireNextFrame(80, &info, &resource);
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
             HRESULT flushed = DwmFlush();
             if (FAILED(flushed)) return flushed;
@@ -384,6 +399,13 @@ HRESULT GlassRenderer::CaptureBackdropOnce() {
             capture_.Reset();
             return hr;
         }
+        if (!resource || info.LastPresentTime.QuadPart == 0) {
+            HRESULT released = capture_->ReleaseFrame();
+            if (FAILED(released)) return released;
+            HRESULT flushed = DwmFlush();
+            if (FAILED(flushed)) return flushed;
+            continue;
+        }
         hr = CopyDesktopFrame(resource.Get());
         HRESULT released = capture_->ReleaseFrame();
         if (FAILED(hr)) return hr;
@@ -391,6 +413,7 @@ HRESULT GlassRenderer::CaptureBackdropOnce() {
         retryAt_ = 0;
         return S_OK;
     }
+    if (!scope.visible) retryAt_ = 0;
     return DXGI_ERROR_WAIT_TIMEOUT;
 }
 
